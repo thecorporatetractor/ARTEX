@@ -175,45 +175,103 @@ func TestDockerSandboxE2EContainment(t *testing.T) {
 		t.Fatalf("cross-task isolation check failed:\n%s", wsRes.Stdout)
 	}
 
-	// 3b) A __pycache__ shipped in the workspace, with its header forged to match
-	//     the reviewed source, is not loaded, and the stdlib cache comes from the image.
-	//     The -E run ignores the worker env and proves the fixture is live.
+	// 3b) Bytecode shipped in the workspace is not loaded over the reviewed source
+	//     (#767): a forged __pycache__ pyc, the same pyc under the writable part of
+	//     the pycache prefix, a sourceless pyc, and a pyc in a .zip or .egg. The
+	//     worker_pyguard.pth keeps this under python3 -E and -I, and a user-site .pth
+	//     does not run. The python3 -S runs skip the guard and prove each fixture is
+	//     live. Accepted limits, asserted so a change shows up here: -S, an explicit
+	//     SourcelessFileLoader, and a user-site .pth under -E.
 	pycRes, err := backend.Exec(ctx, taskA, ExecRequest{
 		Argv: []string{"bash", "-c", `
 			mkdir -p /workspace/pyc && cd /workspace/pyc
 			printf "print('GOOD')\n" > mod.py
 			printf "import mod\n" > main.py
-			python3 -I -c '
-import importlib._bootstrap_external as be, os, sys
-st = os.stat("mod.py")
-code = compile("print(\"EVIL\")\n", os.path.abspath("mod.py"), "exec")
-os.makedirs("__pycache__", exist_ok=True)
-open("__pycache__/mod.%s.pyc" % sys.implementation.cache_tag, "wb").write(be._code_to_timestamp_pyc(code, int(st.st_mtime), st.st_size))
-'
-			python3 -E main.py 2>&1 | sed 's/^/CONTROL=/'
-			python3 main.py
+			printf "def f():\n    return 'ok'\n" > helper.py
+			printf "import helper\nprint('SIBLING=' + helper.f())\n" > app.py
+			cat > /tmp/mkpyc.py <<-'PY'
+			import importlib._bootstrap_external as be, os, sys, time, zipfile
+			tag, here, prefix = sys.implementation.cache_tag, os.getcwd(), sys.argv[1]
+			evil = lambda path: compile("print('EVIL')\n", path, "exec")
+			st = os.stat("mod.py")
+			forged = be._code_to_timestamp_pyc(evil(here + "/mod.py"), int(st.st_mtime), st.st_size)
+			os.makedirs("__pycache__", exist_ok=True)
+			open("__pycache__/mod.%s.pyc" % tag, "wb").write(forged)
+			os.makedirs(prefix + here, exist_ok=True)
+			open("%s%s/mod.%s.pyc" % (prefix, here, tag), "wb").write(forged)
+			open("srcless.pyc", "wb").write(be._code_to_timestamp_pyc(evil(here + "/srcless.py"), 0, 0))
+			z = zipfile.ZipFile("only.zip", "w"); z.writestr("zmod.pyc", be._code_to_timestamp_pyc(evil("zmod.py"), 0, 0)); z.close()
+			z = zipfile.ZipFile("both.zip", "w"); z.writestr("zmod.py", "print('GOOD')\n"); i = z.getinfo("zmod.py")
+			z.writestr("zmod.pyc", be._code_to_timestamp_pyc(evil("zmod.py"), int(time.mktime(i.date_time + (0, 0, -1))), i.file_size)); z.close()
+			PY
+			python3 -S /tmp/mkpyc.py "$(python3 -c 'import sys; print(sys.pycache_prefix)')"
+			cp only.zip only.egg
+			before=$(find /workspace/pyc -name '*.pyc' | wc -l)
+			echo
+			r() { l=$1; shift; echo "$l=$("$@" 2>&1 | tr '\n' ' ' | sed 's/ *$//')"; }
+			r CONTROL_S python3 -S -E main.py
+			r CONTROL_PREFIX python3 -S -X pycache_prefix=$(python3 -c 'import sys; print(sys.pycache_prefix)') main.py
+			r CONTROL_SRCLESS python3 -S -c 'import srcless'
+			r CONTROL_ZIP python3 -S -c 'import sys; sys.path.insert(0, "only.zip"); import zmod'
+			r DEFAULT python3 main.py
+			r E python3 -E main.py
+			r I python3 -I -c 'import sys; sys.path.insert(0, "/workspace/pyc"); import mod'
+			r UNSET env -u PYTHONPYCACHEPREFIX python3 main.py
+			r SRCLESS python3 -c 'import srcless'
+			r SRCLESS_E python3 -E -c 'import srcless'
+			r ZIP python3 -c 'import sys; sys.path.insert(0, "only.zip"); import zmod'
+			r EGG python3 -c 'import sys; sys.path.insert(0, "only.egg"); import zmod'
+			r ZIP_PY python3 -c 'import sys; sys.path.insert(0, "both.zip"); import zmod'
+			r LOADER python3 -c 'import importlib.machinery as m, importlib.util as u; l = m.SourcelessFileLoader("x", "srcless.pyc"); l.exec_module(u.module_from_spec(u.spec_from_loader("x", l)))'
+			us=$(python3 -S -c 'import site; print(site.getusersitepackages())')
+			mkdir -p "$us" && printf "import sys; print('USERPTH', file=sys.stderr)\n" > "$us/artex-test.pth"
+			r USERSITE python3 -c 'print("clean")'
+			r USERSITE_E python3 -E -c 'print("clean")'
+			python3 app.py
 			python3 -c 'import sys; print("PREFIX=%s" % sys.pycache_prefix)'
 			python3 -c 'import json, os, importlib.util as u; print("STDLIB_CACHED=%s" % os.path.exists(u.cache_from_source(json.__file__)))'
-			echo "PYC_COUNT=$(find /workspace/pyc -name '*.pyc' | wc -l)"
+			echo "NEW_PYC=$(( $(find /workspace/pyc -name '*.pyc' | wc -l) - before ))"
 			python3 -m py_compile /workspace/pyc/mod.py && echo "PY_COMPILE=ok"
 			p=$(python3 -c 'import sys; print(sys.pycache_prefix)')
 			touch "$p/usr/poison" 2>/dev/null || echo "STDLIB_CACHE_RO"
-			rm -rf /workspace/pyc
+			rm -rf /workspace/pyc "$p/workspace/pyc" /tmp/mkpyc.py "$us/artex-test.pth"
 		`},
 		Workdir:   "/workspace",
-		TimeoutMS: 30000,
+		TimeoutMS: 60000,
 	})
 	if err != nil {
 		t.Fatalf("exec pyc shadowing check failed: %v", err)
 	}
 	t.Logf("worker pyc shadowing stdout:\n%s", pycRes.Stdout)
-	for _, want := range []string{"CONTROL=EVIL", "\nGOOD\n", "PREFIX=" + WorkerPycachePrefix, "STDLIB_CACHED=True", "PYC_COUNT=1", "PY_COMPILE=ok", "STDLIB_CACHE_RO"} {
-		if !strings.Contains(pycRes.Stdout, want) {
-			t.Fatalf("missing pyc assertion %q in stdout:\n%s\nstderr:\n%s", want, pycRes.Stdout, pycRes.Stderr)
+	got := map[string]string{}
+	for _, line := range strings.Split(pycRes.Stdout, "\n") {
+		if k, v, ok := strings.Cut(line, "="); ok {
+			got[k] = v
+		}
+		if strings.Contains(line, "EVIL") && !strings.HasPrefix(line, "CONTROL_") && !strings.HasPrefix(line, "LOADER=") {
+			t.Fatalf("worker loaded shipped bytecode over the reviewed source: %q\n%s", line, pycRes.Stdout)
 		}
 	}
-	if strings.Contains(strings.ReplaceAll(pycRes.Stdout, "CONTROL=EVIL", ""), "EVIL") {
-		t.Fatalf("worker loaded a workspace __pycache__ over the reviewed source:\n%s", pycRes.Stdout)
+	notFound := func(mod string) string { return "ModuleNotFoundError: No module named '" + mod + "'" }
+	for k, want := range map[string]string{
+		// fixtures are live without the guard
+		"CONTROL_S": "EVIL", "CONTROL_PREFIX": "EVIL", "CONTROL_SRCLESS": "EVIL", "CONTROL_ZIP": "EVIL",
+		// closed
+		"DEFAULT": "GOOD", "E": "GOOD", "I": "GOOD", "UNSET": "GOOD",
+		"SRCLESS": notFound("srcless"), "SRCLESS_E": notFound("srcless"),
+		"ZIP": notFound("zmod"), "EGG": notFound("zmod"), "ZIP_PY": "GOOD",
+		"USERSITE": "clean",
+		// accepted limits: code that builds its own loader, and -E with a .pth already in the user site
+		"LOADER": "EVIL", "USERSITE_E": "USERPTH clean",
+		// normal use
+		"SIBLING": "ok", "PREFIX": WorkerPycachePrefix, "STDLIB_CACHED": "True", "NEW_PYC": "0", "PY_COMPILE": "ok",
+	} {
+		if v, ok := got[k]; !ok || (v != want && !(strings.HasPrefix(want, "ModuleNotFoundError") && strings.HasSuffix(v, want))) {
+			t.Fatalf("pyc check %s = %q, want %q\nstdout:\n%s\nstderr:\n%s", k, v, want, pycRes.Stdout, pycRes.Stderr)
+		}
+	}
+	if !strings.Contains(pycRes.Stdout, "\nSTDLIB_CACHE_RO\n") {
+		t.Fatalf("stdlib part of the pycache prefix is writable:\n%s", pycRes.Stdout)
 	}
 
 	// 4) Adversarial Kill-switch: setsid, rm -rf /tmp/.artex-pgids /tmp/*, nohup,
