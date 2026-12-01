@@ -70,9 +70,9 @@ func FilterPanelEnv(kvs []string) map[string]string {
 		if !ok || !envNameRE.MatchString(k) || IsForbiddenEnvName(k) || len(v) > MaxEnvValueBytes || strings.ContainsRune(v, 0) {
 			continue
 		}
-		// Never override worker proxy, home or Python bytecode variables from panel process env.
+		// Never override worker proxy, home or Python startup variables from panel process env.
 		switch strings.ToUpper(k) {
-		case "PATH", "HOME", "XDG_CACHE_HOME", "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY", "PYTHONPYCACHEPREFIX", "PYTHONDONTWRITEBYTECODE":
+		case "PATH", "HOME", "XDG_CACHE_HOME", "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY", "PYTHONPYCACHEPREFIX", "PYTHONDONTWRITEBYTECODE", "PYTHONNOUSERSITE":
 			continue
 		}
 		out[k] = v
