@@ -1,0 +1,263 @@
+{{- if eq .Values.sandbox.mode "required" }}
+{{- $ns := include "artex.taskNamespace" . }}
+{{- $full := include "artex.fullname" . }}
+# Task pods run under this account; its token is never mounted.
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: {{ $full }}-task
+  namespace: {{ $ns }}
+  labels:
+    {{- include "artex.labels" . | nindent 4 }}
+    app.kubernetes.io/component: task
+automountServiceAccountToken: false
+---
+# Namespace-scoped and limited to what the KubernetesBackend calls. The
+# admission policies below narrow every verb to the runner's own task objects.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: {{ $full }}-runner
+  namespace: {{ $ns }}
+  labels:
+    {{- include "artex.labels" . | nindent 4 }}
+    app.kubernetes.io/component: runner
+rules:
+  - apiGroups: [""]
+    resources: ["pods"]
+    verbs: ["get", "list", "create", "delete"]
+  # Exec over WebSocket is a GET on pods/exec; create covers SPDY clients.
+  - apiGroups: [""]
+    resources: ["pods/exec"]
+    verbs: ["get", "create"]
+  - apiGroups: [""]
+    resources: ["services"]
+    verbs: ["get", "list", "create", "delete"]
+  - apiGroups: ["networking.k8s.io"]
+    resources: ["networkpolicies"]
+    verbs: ["get", "list", "create", "update", "delete"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: {{ $full }}-runner
+  namespace: {{ $ns }}
+  labels:
+    {{- include "artex.labels" . | nindent 4 }}
+    app.kubernetes.io/component: runner
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: {{ $full }}-runner
+subjects:
+  - kind: ServiceAccount
+    name: {{ $full }}-runner
+    namespace: {{ .Release.Namespace }}
+{{- if include "artex.admissionPolicy" . }}
+{{- $user := printf "system:serviceaccount:%s:%s-runner" .Release.Namespace $full }}
+{{- $worker := include "artex.sandboxImage" (list . .Values.images.worker) }}
+{{- $proxy := include "artex.sandboxImage" (list . .Values.images.egressProxy) }}
+{{- $prefix := printf "%s-%s-" .Release.Namespace $full }}
+{{- /* Address lists mirrored from sandbox/kube.go and sandbox/policy.go
+       (helmchart_test.go keeps them in sync). ::ffff:0:0/96 is left out: CEL's
+       cidr() refuses IPv4-mapped prefixes, so such a block is denied anyway. */}}
+{{- $kubeNever := list "0.0.0.0/8" "127.0.0.0/8" "169.254.0.0/16" "168.63.129.16/32" "100.100.100.200/32" "::/128" "::1/128" "fe80::/10" "fd00:ec2::254/128" "fd20:ce::254/128" "64:ff9b::a9fe:0/112" }}
+{{- $proxyDenied := list "0.0.0.0/8" "10.0.0.0/8" "100.64.0.0/10" "100.100.100.200/32" "127.0.0.0/8" "168.63.129.16/32" "169.254.0.0/16" "172.16.0.0/12" "192.168.0.0/16" "224.0.0.0/4" "240.0.0.0/4" }}
+{{- $scopeDenied := concat $proxyDenied (list "::/128" "::1/128" "fc00::/7" "fe80::/10" "fd00:ec2::254/128" "ff00::/8") }}
+{{- $cluster := splitList "," (include "artex.clusterCIDRs" .) | compact }}
+{{- $never := concat $kubeNever $cluster }}
+{{- $required := concat $proxyDenied (.Values.sandbox.proxyDeniedCIDRs | default list) }}
+{{- range $never }}{{ if not (contains ":" .) }}{{ $required = append $required . }}{{ end }}{{ end }}
+{{- $match := printf "request.userInfo.username == '%s'" $user }}
+{{- $podName := "^artex-[wp]-[0-9a-f]{32}-[0-9a-f]{6}$" }}
+{{- $objName := "^artex-[wp]-[0-9a-f]{32}$" }}
+---
+# Task pods exactly as the KubernetesBackend builds them (workerPodObj,
+# proxyPodObj, basePodSpec): nothing that reads the chart's Secret, the panel's
+# volumes or the host, runs as root, or joins another workload's Service or
+# NetworkPolicy through its labels.
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: {{ $prefix }}task-pods
+  labels:
+    {{- include "artex.labels" . | nindent 4 }}
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+      - apiGroups: [""]
+        apiVersions: ["v1"]
+        operations: ["CREATE", "UPDATE"]
+        resources: ["pods"]
+  matchConditions:
+    - name: runner
+      expression: {{ $match | quote }}
+  variables:
+    - name: isWorker
+      expression: "object.metadata.name.startsWith('artex-w-')"
+    - name: labels
+      expression: "{'artex.managed_by': 'artex-runner', 'artex.task_hash': object.metadata.name.substring(8, 40), 'artex.component': variables.isWorker ? 'worker' : 'egress-proxy'}"
+    - name: c
+      expression: "object.spec.containers[0]"
+  validations:
+    - expression: {{ printf "object.metadata.name.matches('%s')" $podName | quote }}
+      message: task pods are named artex-<w|p>-<task hash>-<generation>
+    - expression: "has(object.metadata.labels) && object.metadata.labels == variables.labels"
+      message: task pod labels are exactly artex.managed_by, artex.task_hash and artex.component of this pod
+    - expression: {{ printf "has(object.spec.serviceAccountName) && object.spec.serviceAccountName == '%s-task' && has(object.spec.automountServiceAccountToken) && !object.spec.automountServiceAccountToken" $full | quote }}
+      message: task pods run as the task service account without its token
+    - expression: "!(has(object.spec.hostNetwork) && object.spec.hostNetwork) && !(has(object.spec.hostPID) && object.spec.hostPID) && !(has(object.spec.hostIPC) && object.spec.hostIPC) && !(has(object.spec.shareProcessNamespace) && object.spec.shareProcessNamespace)"
+      message: host namespaces and a shared process namespace are not allowed
+    - expression: "size(object.spec.containers) == 1 && (!has(object.spec.initContainers) || size(object.spec.initContainers) == 0) && (!has(object.spec.ephemeralContainers) || size(object.spec.ephemeralContainers) == 0)"
+      message: task pods have exactly one container and no init or ephemeral containers
+    - expression: {{ printf "variables.isWorker ? (variables.c.name == 'worker' && variables.c.image == '%s') : (variables.c.name == 'egress-proxy' && variables.c.image == '%s')" $worker $proxy | quote }}
+      message: a worker pod runs the worker image, a proxy pod the egress proxy image
+    - expression: "has(object.spec.securityContext) && has(object.spec.securityContext.runAsNonRoot) && object.spec.securityContext.runAsNonRoot && has(object.spec.securityContext.runAsUser) && object.spec.securityContext.runAsUser == 10001 && has(object.spec.securityContext.runAsGroup) && object.spec.securityContext.runAsGroup == 10001 && has(object.spec.securityContext.seccompProfile) && object.spec.securityContext.seccompProfile.type == 'RuntimeDefault' && !has(object.spec.securityContext.fsGroup) && (!has(object.spec.securityContext.supplementalGroups) || size(object.spec.securityContext.supplementalGroups) == 0) && (!has(object.spec.securityContext.sysctls) || size(object.spec.securityContext.sysctls) == 0) && !has(object.spec.securityContext.seLinuxOptions) && !has(object.spec.securityContext.windowsOptions) && (!has(object.spec.securityContext.appArmorProfile) || object.spec.securityContext.appArmorProfile.type == 'RuntimeDefault')"
+      message: the pod runs as 10001:10001, non-root, RuntimeDefault seccomp, no fsGroup, supplemental groups, sysctls or SELinux/AppArmor overrides
+    - expression: "has(variables.c.securityContext) && has(variables.c.securityContext.allowPrivilegeEscalation) && !variables.c.securityContext.allowPrivilegeEscalation && has(variables.c.securityContext.readOnlyRootFilesystem) && variables.c.securityContext.readOnlyRootFilesystem && !(has(variables.c.securityContext.privileged) && variables.c.securityContext.privileged) && has(variables.c.securityContext.capabilities) && has(variables.c.securityContext.capabilities.drop) && variables.c.securityContext.capabilities.drop == ['ALL'] && (!has(variables.c.securityContext.capabilities.add) || size(variables.c.securityContext.capabilities.add) == 0) && (!has(variables.c.securityContext.runAsNonRoot) || variables.c.securityContext.runAsNonRoot) && (!has(variables.c.securityContext.runAsUser) || variables.c.securityContext.runAsUser == 10001) && (!has(variables.c.securityContext.runAsGroup) || variables.c.securityContext.runAsGroup == 10001) && (!has(variables.c.securityContext.seccompProfile) || variables.c.securityContext.seccompProfile.type == 'RuntimeDefault') && (!has(variables.c.securityContext.appArmorProfile) || variables.c.securityContext.appArmorProfile.type == 'RuntimeDefault') && !has(variables.c.securityContext.seLinuxOptions) && !has(variables.c.securityContext.windowsOptions) && (!has(variables.c.securityContext.procMount) || variables.c.securityContext.procMount == 'Default')"
+      message: the container drops ALL capabilities, adds none, has a read-only root filesystem, no privilege escalation and runs as 10001
+    - expression: "(!has(variables.c.envFrom) || size(variables.c.envFrom) == 0) && (!has(variables.c.env) || variables.c.env.all(e, !has(e.valueFrom))) && (!has(variables.c.ports) || variables.c.ports.all(p, (!has(p.hostPort) || p.hostPort == 0) && !has(p.hostIP))) && (!has(variables.c.volumeDevices) || size(variables.c.volumeDevices) == 0)"
+      message: no environment from Secrets or other objects, host ports or block devices
+    # Kubelet runs probes and hooks from the node: a host there would bypass every
+    # NetworkPolicy. The backend sets only the proxy's tcpSocket readiness probe.
+    - expression: "!has(variables.c.livenessProbe) && !has(variables.c.startupProbe) && !has(variables.c.lifecycle) && (!has(variables.c.readinessProbe) || (!has(variables.c.readinessProbe.httpGet) && !has(variables.c.readinessProbe.grpc) && (!has(variables.c.readinessProbe.tcpSocket) || !has(variables.c.readinessProbe.tcpSocket.host) || variables.c.readinessProbe.tcpSocket.host == '')))"
+      message: no liveness or startup probes or lifecycle hooks, and a readiness probe never names a host
+    # dyn(): the type checker does not model quantity maps (runtime is unaffected).
+    - expression: {{ printf "has(variables.c.resources) && has(dyn(variables.c.resources).limits) && 'cpu' in dyn(variables.c.resources).limits && 'memory' in dyn(variables.c.resources).limits && quantity(dyn(variables.c.resources).limits['cpu']).compareTo(quantity(variables.isWorker ? '%s' : '500m')) <= 0 && quantity(dyn(variables.c.resources).limits['memory']).compareTo(quantity(variables.isWorker ? '%s' : '256Mi')) <= 0 && (!variables.isWorker || ('ephemeral-storage' in dyn(variables.c.resources).limits && quantity(dyn(variables.c.resources).limits['ephemeral-storage']).compareTo(quantity('1Gi')) <= 0))" .Values.sandbox.worker.cpuLimit .Values.sandbox.worker.memoryLimit | quote }}
+      message: CPU and memory limits are set and within the configured worker (or proxy) limits; the worker's ephemeral storage is at most 1Gi
+    - expression: "(!has(object.spec.hostUsers) || !object.spec.hostUsers) && has(object.spec.dnsPolicy) && object.spec.dnsPolicy == (variables.isWorker ? 'None' : 'ClusterFirst') && (!has(object.spec.imagePullSecrets) || size(object.spec.imagePullSecrets) == 0) && (!has(object.spec.hostname) || object.spec.hostname == '') && (!has(object.spec.subdomain) || object.spec.subdomain == '') && (!has(object.metadata.ownerReferences) || size(object.metadata.ownerReferences) == 0) && (!has(object.metadata.finalizers) || size(object.metadata.finalizers) == 0)"
+      message: no hostUsers, other DNS policy, pull secrets, hostname, subdomain, owner references or finalizers
+    - expression: "(!has(object.spec.nodeName) || object.spec.nodeName == '') && (!has(object.spec.nodeSelector) || size(object.spec.nodeSelector) == 0) && (!has(object.spec.priorityClassName) || object.spec.priorityClassName == '') && (!has(object.spec.schedulerName) || object.spec.schedulerName == 'default-scheduler') && (!has(object.spec.tolerations) || object.spec.tolerations.all(t, has(t.key) && t.key in ['node.kubernetes.io/not-ready', 'node.kubernetes.io/unreachable'] && has(t.effect) && t.effect == 'NoExecute'))"
+      message: task pods do not choose their node, scheduler or priority, and tolerate no taints
+    {{- if include "artex.pinToNode" . }}
+    - expression: "!has(object.spec.affinity) || (!has(object.spec.affinity.podAffinity) && !has(object.spec.affinity.podAntiAffinity) && has(object.spec.affinity.nodeAffinity) && !has(object.spec.affinity.nodeAffinity.preferredDuringSchedulingIgnoredDuringExecution) && has(object.spec.affinity.nodeAffinity.requiredDuringSchedulingIgnoredDuringExecution) && object.spec.affinity.nodeAffinity.requiredDuringSchedulingIgnoredDuringExecution.nodeSelectorTerms.all(t, !has(t.matchExpressions) && has(t.matchFields) && t.matchFields.all(f, f.key == 'metadata.name' && f.operator == 'In')))"
+      message: the only affinity is the runner's node pin
+    {{- else }}
+    - expression: "!has(object.spec.affinity)"
+      message: task pods have no affinity
+    {{- end }}
+    - expression: {{ with .Values.sandbox.runtimeClassName }}{{ printf "has(object.spec.runtimeClassName) && object.spec.runtimeClassName == '%s'" . | quote }}{{ else }}"!has(object.spec.runtimeClassName) || object.spec.runtimeClassName == ''"{{ end }}
+      message: task pods use the configured RuntimeClass
+    - expression: {{ printf "has(object.spec.volumes) && object.spec.volumes.all(v, v.name == 'data' ? (has(v.persistentVolumeClaim) && v.persistentVolumeClaim.claimName == '%s') : (variables.isWorker && (v.name in ['tmp', 'home'] || v.name.matches('^pycache-(workspace|tmp|home)$')) && has(v.emptyDir) && has(v.emptyDir.medium) && v.emptyDir.medium == 'Memory' && has(dyn(v.emptyDir).sizeLimit) && quantity(dyn(v.emptyDir).sizeLimit).compareTo(quantity('512Mi')) <= 0))" (include "artex.taskDataClaim" .) | quote }}
+      message: volumes are the sandbox claim (data) and, for workers, the tmp, home and pycache-<workspace|tmp|home> memory emptyDirs (at most 512Mi)
+    - expression: "!has(variables.c.volumeMounts) || variables.c.volumeMounts.all(m, !has(m.subPathExpr) && (!has(m.mountPropagation) || m.mountPropagation == 'None') && (m.name != 'data' || (has(m.subPath) && !m.subPath.contains('..') && m.subPath.matches(variables.isWorker ? '^tasks/[a-zA-Z0-9][a-zA-Z0-9_.-]{0,63}$' : '^egress-audit/[a-zA-Z0-9][a-zA-Z0-9_.-]{0,63}$'))))"
+      message: the sandbox claim is mounted only at tasks/<task> (worker) or egress-audit/<task> (proxy)
+    # Mount paths as the backend sets them, so no writable emptyDir covers part of
+    # the read-only root filesystem. /usr/local/lib/artex-pycache is
+    # WorkerPycachePrefix from sandbox/types.go (hardcoded here).
+    - expression: "!has(variables.c.volumeMounts) || variables.c.volumeMounts.all(m, variables.isWorker ? (m.name == 'data' ? m.mountPath == '/workspace' : m.name == 'tmp' ? m.mountPath == '/tmp' : m.name == 'home' ? m.mountPath == '/home/exec' : (m.name.startsWith('pycache-') && m.mountPath.startsWith('/usr/local/lib/artex-pycache/') && !m.mountPath.contains('..'))) : (m.name == 'data' && m.mountPath == '/audit'))"
+      message: mounts are at the backend's paths (/workspace, /tmp, /home/exec, the pycache prefix; /audit for the proxy)
+---
+# Every object the runner touches, exec included, is one of its per-task objects.
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: {{ $prefix }}task-objects
+  labels:
+    {{- include "artex.labels" . | nindent 4 }}
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+      - apiGroups: [""]
+        apiVersions: ["v1"]
+        operations: ["CREATE", "UPDATE", "DELETE", "CONNECT"]
+        resources: ["pods", "pods/exec", "pods/attach", "pods/portforward", "pods/ephemeralcontainers", "services"]
+      - apiGroups: ["networking.k8s.io"]
+        apiVersions: ["v1"]
+        operations: ["CREATE", "UPDATE", "DELETE"]
+        resources: ["networkpolicies"]
+  matchConditions:
+    - name: runner
+      expression: {{ $match | quote }}
+  validations:
+    - expression: {{ printf "request.resource.resource == 'pods' ? request.name.matches('%s') : (request.resource.resource == 'services' ? request.name.matches('^artex-p-[0-9a-f]{32}$') : request.name.matches('%s'))" $podName $objName | quote }}
+      message: the runner may only touch its own task pods, proxy services and task policies
+    - expression: "request.operation in ['DELETE', 'CONNECT'] || request.resource.resource == 'pods' || (has(object.metadata.labels) && object.metadata.labels == {'artex.managed_by': 'artex-runner', 'artex.task_hash': request.name.substring(8, 40), 'artex.component': request.name.startsWith('artex-w-') ? 'worker' : 'egress-proxy'} && (!has(object.metadata.ownerReferences) || size(object.metadata.ownerReferences) == 0) && (!has(object.metadata.finalizers) || size(object.metadata.finalizers) == 0))"
+      message: runner objects carry exactly artex.managed_by, artex.task_hash and artex.component of their task, and no owner references or finalizers
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: {{ $prefix }}task-services
+  labels:
+    {{- include "artex.labels" . | nindent 4 }}
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+      - apiGroups: [""]
+        apiVersions: ["v1"]
+        operations: ["CREATE", "UPDATE"]
+        resources: ["services"]
+  matchConditions:
+    - name: runner
+      expression: {{ $match | quote }}
+  validations:
+    - expression: "object.spec.type == 'ClusterIP' && (!has(object.spec.clusterIP) || object.spec.clusterIP != 'None') && (!has(object.spec.externalIPs) || size(object.spec.externalIPs) == 0) && has(object.spec.selector) && has(object.metadata.labels) && object.spec.selector == object.metadata.labels && object.spec.ports.all(p, p.protocol == 'TCP' && p.port in [3128, 1080])"
+      message: a proxy service is a ClusterIP service on 3128/1080 selecting exactly its task's proxy pod
+---
+# Per-task policies in the shapes the backend builds (workerPolicyObj,
+# proxyPolicyObj): the worker reaches only its proxy; the proxy is reached only
+# by its worker and reaches cluster DNS, the internet minus the denied ranges,
+# and scope ranges that keep every cluster and metadata range excepted.
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: {{ $prefix }}task-networkpolicies
+  labels:
+    {{- include "artex.labels" . | nindent 4 }}
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+      - apiGroups: ["networking.k8s.io"]
+        apiVersions: ["v1"]
+        operations: ["CREATE", "UPDATE"]
+        resources: ["networkpolicies"]
+  matchConditions:
+    - name: runner
+      expression: {{ $match | quote }}
+  variables:
+    - name: isWorker
+      expression: "object.metadata.name.startsWith('artex-w-')"
+    - name: workerSel
+      expression: "{'artex.managed_by': 'artex-runner', 'artex.task_hash': object.metadata.name.substring(8, 40), 'artex.component': 'worker'}"
+    - name: proxySel
+      expression: "{'artex.managed_by': 'artex-runner', 'artex.task_hash': object.metadata.name.substring(8, 40), 'artex.component': 'egress-proxy'}"
+    - name: required
+      expression: {{ include "artex.celList" (uniq $required) | quote }}
+    - name: never
+      expression: {{ include "artex.celList" (uniq (ternary $never (concat $never $scopeDenied) (gt (len $cluster) 0))) | quote }}
+    - name: dns
+      expression: {{ printf "{'kubernetes.io/metadata.name': '%s'}" .Values.sandbox.dns.namespace | quote }}
+    - name: dnsPods
+      expression: {{ include "artex.celMap" .Values.sandbox.dns.podLabels | quote }}
+  validations:
+    - expression: "object.spec.podSelector.matchLabels == (variables.isWorker ? variables.workerSel : variables.proxySel) && !has(object.spec.podSelector.matchExpressions) && has(object.spec.policyTypes) && size(object.spec.policyTypes) == 2 && 'Ingress' in object.spec.policyTypes && 'Egress' in object.spec.policyTypes"
+      message: a task policy selects exactly its own pod and covers ingress and egress
+    - expression: "!has(object.spec.ingress) || object.spec.ingress.all(r, !variables.isWorker && has(r.from) && size(r.from) > 0 && r.from.all(p, has(p.podSelector) && !has(p.podSelector.matchExpressions) && has(p.podSelector.matchLabels) && p.podSelector.matchLabels == variables.workerSel && !has(p.namespaceSelector) && !has(p.ipBlock)))"
+      message: only the task's worker may reach its proxy; nothing reaches a worker
+    - expression: "has(object.spec.egress) && object.spec.egress.all(r, has(r.to) && size(r.to) > 0 && (variables.isWorker ? (r.to.all(p, has(p.podSelector) && !has(p.podSelector.matchExpressions) && has(p.podSelector.matchLabels) && p.podSelector.matchLabels == variables.proxySel && !has(p.namespaceSelector) && !has(p.ipBlock)) && has(r.ports) && r.ports.all(q, q.protocol == 'TCP' && q.port in [3128, 1080] && !has(q.endPort))) : (r.to.all(p, has(p.namespaceSelector) && !has(p.namespaceSelector.matchExpressions) && p.namespaceSelector.matchLabels == variables.dns && has(p.podSelector) && !has(p.podSelector.matchExpressions) && p.podSelector.matchLabels == variables.dnsPods && !has(p.ipBlock)) && has(r.ports) && r.ports.all(q, q.port == 53 && !has(q.endPort))) || r.to.all(p, has(p.ipBlock) && !has(p.podSelector) && !has(p.namespaceSelector))))"
+      message: the worker reaches only its proxy on 3128/1080; the proxy reaches DNS pods on 53 and address blocks
+    - expression: "variables.isWorker || object.spec.egress.all(r, r.to.all(p, !has(p.ipBlock) || (p.ipBlock.cidr == '0.0.0.0/0' ? (has(p.ipBlock.except) && variables.required.all(n, p.ipBlock.except.exists(x, cidr(x).containsCIDR(n)))) : variables.never.all(n, !cidr(n).containsCIDR(p.ipBlock.cidr) && (!cidr(p.ipBlock.cidr).containsCIDR(n) || (has(p.ipBlock.except) && p.ipBlock.except.exists(x, cidr(x).containsCIDR(n))))))))"
+      message: the proxy's internet block excepts every denied range, and no scope block opens a cluster, metadata or (without sandbox.clusterCIDRs) private range
+{{- range $p := list "task-pods" "task-objects" "task-services" "task-networkpolicies" }}
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: {{ $prefix }}{{ $p }}
+  labels:
+    {{- include "artex.labels" $ | nindent 4 }}
+spec:
+  policyName: {{ $prefix }}{{ $p }}
+  validationActions: ["Deny"]
+  matchResources:
+    namespaceSelector:
+      matchLabels:
+        kubernetes.io/metadata.name: {{ $ns }}
+{{- end }}
+{{- end }}
+{{- end }}

@@ -1,0 +1,197 @@
+{{- if eq .Values.sandbox.mode "required" }}
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: {{ include "artex.fullname" . }}-runner
+  labels:
+    {{- include "artex.labels" . | nindent 4 }}
+    app.kubernetes.io/component: runner
+  {{- with .Values.serviceAccount.annotations }}
+  annotations:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "artex.fullname" . }}-runner
+  labels:
+    {{- include "artex.labels" . | nindent 4 }}
+    app.kubernetes.io/component: runner
+spec:
+  replicas: {{ .Values.runner.replicas }}
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      {{- include "artex.selector" (list . "runner") | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "artex.labels" . | nindent 8 }}
+        app.kubernetes.io/component: runner
+      annotations:
+        checksum/secret: {{ include (print $.Template.BasePath "/secret.yaml") . | sha256sum }}
+    spec:
+      {{- include "artex.pullSecrets" . | nindent 6 }}
+      serviceAccountName: {{ include "artex.fullname" . }}-runner
+      enableServiceLinks: false
+      securityContext:
+        seccompProfile:
+          type: RuntimeDefault
+      {{- with .Values.runner.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.runner.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      initContainers:
+        # tasks/ and egress-audit/ must be real root-owned directories: a symlink
+        # there would redirect every task pod's sub path.
+        - name: sandbox-dirs
+          image: {{ include "artex.sandboxImage" (list . .Values.images.runner) | quote }}
+          imagePullPolicy: {{ .Values.images.pullPolicy }}
+          command:
+            - sh
+            - -c
+            - |
+              set -eu
+              for d in tasks egress-audit; do
+                if [ -L "/sandbox/$d" ]; then echo "/sandbox/$d is a symlink" >&2; exit 1; fi
+                mkdir -p "/sandbox/$d"
+                chown 0:0 "/sandbox/$d"
+                chmod 0755 "/sandbox/$d"
+              done
+          securityContext:
+            runAsUser: 0
+            runAsGroup: 0
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+              add: ["CHOWN"]
+          resources:
+            limits:
+              cpu: 100m
+              memory: 64Mi
+          volumeMounts:
+            - name: sandbox
+              mountPath: /sandbox
+      containers:
+        - name: runner
+          image: {{ include "artex.sandboxImage" (list . .Values.images.runner) | quote }}
+          imagePullPolicy: {{ .Values.images.pullPolicy }}
+          env:
+            - name: ARTEX_RUNNER_BACKEND
+              value: kubernetes
+            - name: ARTEX_RUNNER_ADDR
+              value: {{ printf ":%d" (int .Values.runner.port) | quote }}
+            - name: ARTEX_RUNNER_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "artex.secretName" . }}
+                  key: ARTEX_RUNNER_TOKEN
+            - name: ARTEX_KUBE_NAMESPACE
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.namespace
+            - name: ARTEX_KUBE_DATA_CLAIM
+              value: {{ include "artex.taskDataClaim" . | quote }}
+            - name: ARTEX_KUBE_TASKS_SUBPATH
+              value: tasks
+            - name: ARTEX_KUBE_AUDIT_SUBPATH
+              value: egress-audit
+            - name: ARTEX_KUBE_SERVICE_ACCOUNT
+              value: {{ include "artex.fullname" . }}-task
+            - name: ARTEX_KUBE_IMAGE_PULL_POLICY
+              value: {{ .Values.images.pullPolicy | quote }}
+            - name: ARTEX_WORKER_IMAGE
+              value: {{ include "artex.sandboxImage" (list . .Values.images.worker) | quote }}
+            - name: ARTEX_EGRESS_PROXY_IMAGE
+              value: {{ include "artex.sandboxImage" (list . .Values.images.egressProxy) | quote }}
+            - name: ARTEX_WORKSPACE_ROOT
+              value: /app/data/tasks
+            - name: ARTEX_AUDIT_ROOT
+              value: /app/data/egress-audit
+            - name: ARTEX_KUBE_POD_READY_TIMEOUT
+              value: {{ .Values.sandbox.podReadyTimeout | quote }}
+            - name: ARTEX_KUBE_WORKER_CPU_LIMIT
+              value: {{ .Values.sandbox.worker.cpuLimit | quote }}
+            - name: ARTEX_KUBE_WORKER_MEMORY_LIMIT
+              value: {{ .Values.sandbox.worker.memoryLimit | quote }}
+            - name: ARTEX_KUBE_DNS_NAMESPACE
+              value: {{ .Values.sandbox.dns.namespace | quote }}
+            - name: ARTEX_KUBE_DNS_LABELS
+              value: {{ $l := list }}{{ range $k, $v := .Values.sandbox.dns.podLabels }}{{ $l = append $l (printf "%s=%s" $k $v) }}{{ end }}{{ join "," $l | quote }}
+            {{- with include "artex.clusterCIDRs" . }}
+            - name: ARTEX_KUBE_CLUSTER_CIDRS
+              value: {{ . | quote }}
+            {{- end }}
+            {{- with .Values.sandbox.proxyDeniedCIDRs }}
+            - name: ARTEX_KUBE_PROXY_DENIED_CIDRS
+              value: {{ join "," . | quote }}
+            {{- end }}
+            {{- with .Values.sandbox.runtimeClassName }}
+            - name: ARTEX_KUBE_RUNTIME_CLASS
+              value: {{ . | quote }}
+            {{- end }}
+            {{- if include "artex.pinToNode" . }}
+            - name: ARTEX_KUBE_PIN_NODE
+              valueFrom:
+                fieldRef:
+                  fieldPath: spec.nodeName
+            {{- end }}
+          ports:
+            - name: runner
+              containerPort: {{ .Values.runner.port }}
+          # The token reaches curl on stdin (printf is a shell builtin), never argv.
+          readinessProbe:
+            exec:
+              command: ["sh", "-c", "printf 'Authorization: Bearer %s\\n' \"$ARTEX_RUNNER_TOKEN\" | curl -fsS -H @- http://127.0.0.1:{{ .Values.runner.port }}/v1/health"]
+            periodSeconds: 10
+            timeoutSeconds: 5
+          livenessProbe:
+            tcpSocket:
+              port: runner
+            periodSeconds: 20
+          # Root only to create and chown per-task directories to 10001 (CAP_CHOWN);
+          # no other capability, read-only root filesystem.
+          securityContext:
+            runAsUser: 0
+            runAsGroup: 0
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+              add: ["CHOWN"]
+          resources:
+            {{- toYaml .Values.runner.resources | nindent 12 }}
+          volumeMounts:
+            - name: sandbox
+              mountPath: /app/data/tasks
+              subPath: tasks
+            - name: sandbox
+              mountPath: /app/data/egress-audit
+              subPath: egress-audit
+      volumes:
+        - name: sandbox
+          persistentVolumeClaim:
+            claimName: {{ include "artex.sandboxClaim" . }}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "artex.fullname" . }}-runner
+  labels:
+    {{- include "artex.labels" . | nindent 4 }}
+    app.kubernetes.io/component: runner
+spec:
+  selector:
+    {{- include "artex.selector" (list . "runner") | nindent 4 }}
+  ports:
+    - name: runner
+      port: {{ .Values.runner.port }}
+      targetPort: runner
+{{- end }}
