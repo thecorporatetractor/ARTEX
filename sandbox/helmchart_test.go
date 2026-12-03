@@ -5,6 +5,7 @@ import (
 	"errors"
 	"io"
 	"maps"
+	"net/netip"
 	"os"
 	"os/exec"
 	"regexp"
@@ -588,4 +589,374 @@ func TestHelmChartRunnerEnvMatchesBackend(t *testing.T) {
 			t.Errorf("panel env has %s", k)
 		}
 	}
+}
+
+// The sandbox images have no appVersion fallback: 0.7.1 has no Kubernetes backend.
+func TestHelmChartRequiresSandboxImageTag(t *testing.T) {
+	out, err := helmTemplate(t, "--api-versions", vapAPI)
+	if err == nil || !strings.Contains(string(out), "first ARTEX release with the Kubernetes sandbox backend") {
+		t.Fatalf("default values rendered without a sandbox image tag: %v %s", err, out)
+	}
+	digest := "sha256:" + strings.Repeat("ab", 32)
+	objs := renderChart(t, "images.tag=", "images.runner.tag=1.0.0", "images.worker.digest="+digest, "images.egressProxy.tag=1.0.1")
+	plain, _ := runnerEnv(t, objs)
+	if plain[EnvWorkerImage] != "ghcr.io/baarai/artex-worker@"+digest || plain[EnvProxyImage] != "ghcr.io/baarai/artex-egress-proxy:1.0.1" {
+		t.Errorf("task images = %s %s", plain[EnvWorkerImage], plain[EnvProxyImage])
+	}
+	// The digest-pinned reference is also the one the admission policy admits.
+	vap := findObj(objs, "ValidatingAdmissionPolicy", "artex-ns-rel-artex-task-pods")
+	if pods, _ := policyExprs(t, objs, "task-pods"); !strings.Contains(pods, "'ghcr.io/baarai/artex-worker@"+digest+"'") {
+		t.Errorf("policy images %v", vap)
+	}
+	if dig(podSpecOf(findObj(objs, "Deployment", "rel-artex-runner")), "containers", 0, "image") != "ghcr.io/baarai/artex-runner:1.0.0" {
+		t.Error("runner image tag not applied")
+	}
+	if p := podSpecOf(findObj(objs, "Deployment", "rel-artex-panel")); dig(p, "containers", 0, "image") != "ghcr.io/baarai/artex:"+chartAppVersion(t) ||
+		dig(p, "initContainers", 0, "image") != dig(p, "containers", 0, "image") {
+		t.Errorf("panel images %v", dig(p, "containers", 0, "image"))
+	}
+	if out, err := helmTemplate(t, "--set", "sandbox.mode=off"); err != nil {
+		t.Errorf("sandbox off needs no sandbox image: %s", out)
+	}
+}
+
+func chartAppVersion(t *testing.T) string {
+	t.Helper()
+	raw, err := os.ReadFile(chartDir + "/Chart.yaml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	m := regexp.MustCompile(`(?m)^appVersion:\s*"?([^"\n]+)"?`).FindSubmatch(raw)
+	if m == nil {
+		t.Fatal("no appVersion in Chart.yaml")
+	}
+	return string(m[1])
+}
+
+func TestHelmChartSecretsWiring(t *testing.T) {
+	objs := renderChart(t, "secrets.anthropicApiKey=sk-test")
+	keys := findObj(objs, "Secret", "rel-artex-secrets")["data"].(map[string]any)
+	for _, k := range []string{"ARTEX_RUNNER_TOKEN", "POSTGRES_PASSWORD", "ANTHROPIC_API_KEY"} {
+		if keys[k] == nil || keys[k] == "" {
+			t.Errorf("secret missing %s", k)
+		}
+	}
+	if keys["OPENAI_API_KEY"] != nil {
+		t.Error("empty OpenAI key rendered")
+	}
+	// Every non-optional secretKeyRef resolves to a key the chart renders, and no
+	// secret value appears as a plain env value.
+	for _, w := range append(objsOfKind(objs, "Deployment"), objsOfKind(objs, "StatefulSet")...) {
+		for _, c := range dig(podSpecOf(w), "containers").([]any) {
+			plain, refs := containerEnv(c)
+			for name, ref := range refs {
+				if sk := dig(ref, "secretKeyRef"); sk != nil && (dig(sk, "name") != "rel-artex-secrets" ||
+					dig(sk, "optional") != true && keys[dig(sk, "key").(string)] == nil) {
+					t.Errorf("%s reads %v", name, sk)
+				}
+			}
+			for k, v := range plain {
+				if IsForbiddenEnvName(k) && strings.HasSuffix(k, "_TOKEN") || v == "sk-test" {
+					t.Errorf("secret-looking env %s in plain text", k)
+				}
+			}
+		}
+	}
+	panel, _ := containerEnv(dig(podSpecOf(findObj(objs, "Deployment", "rel-artex-panel")), "containers", 0))
+	if panel[EnvRunnerURL] != "http://rel-artex-runner:8789" || findObj(objs, "Service", "rel-artex-runner") == nil {
+		t.Errorf("runner URL %q", panel[EnvRunnerURL])
+	}
+
+	existing := renderChart(t, "secrets.existingSecret=mine")
+	if len(objsOfKind(existing, "Secret")) != 0 {
+		t.Error("secret rendered despite existingSecret")
+	}
+	if _, refs := runnerEnv(t, existing); dig(refs[EnvRunnerToken], "secretKeyRef", "name") != "mine" {
+		t.Errorf("existingSecret not used: %v", refs[EnvRunnerToken])
+	}
+}
+
+func TestHelmChartAccessModePinning(t *testing.T) {
+	// ReadWriteOnce: the panel follows the runner's node and task pods are pinned to
+	// it, so a runner-only install (panel.replicas=0) still schedules.
+	rwo := renderChart(t)
+	runner := podSpecOf(findObj(rwo, "Deployment", "rel-artex-runner"))
+	if dig(runner, "affinity") != nil {
+		t.Errorf("runner has affinity %v: it would not schedule without a panel", dig(runner, "affinity"))
+	}
+	panel := podSpecOf(findObj(rwo, "Deployment", "rel-artex-panel"))
+	if dig(panel, "affinity", "podAffinity", "requiredDuringSchedulingIgnoredDuringExecution", 0, "labelSelector", "matchLabels", "app.kubernetes.io/component") != "runner" {
+		t.Errorf("RWO panel not co-located with runner: %v", dig(panel, "affinity"))
+	}
+	if _, refs := runnerEnv(t, rwo); dig(refs["ARTEX_KUBE_PIN_NODE"], "fieldRef", "fieldPath") != "spec.nodeName" {
+		t.Errorf("RWO pin node env = %v", refs["ARTEX_KUBE_PIN_NODE"])
+	}
+	rwx := renderChart(t, "persistence.sandbox.accessMode=ReadWriteMany")
+	if a := dig(podSpecOf(findObj(rwx, "Deployment", "rel-artex-panel")), "affinity"); a != nil {
+		t.Errorf("RWX panel pinned: %v", a)
+	}
+	if _, refs := runnerEnv(t, rwx); refs["ARTEX_KUBE_PIN_NODE"] != nil {
+		t.Error("RWX still pins task pods")
+	}
+	if a := dig(podSpecOf(findObj(renderChart(t, "sandbox.mode=off"), "Deployment", "rel-artex-panel")), "affinity"); a != nil {
+		t.Errorf("sandbox off panel has affinity %v", a)
+	}
+}
+
+func TestHelmChartModesAndOptions(t *testing.T) {
+	off := renderChart(t, "sandbox.mode=off")
+	for _, kind := range []string{"Role", "RoleBinding", "ServiceAccount", "ValidatingAdmissionPolicy"} {
+		if n := len(objsOfKind(off, kind)); n != 0 {
+			t.Errorf("sandbox off renders %d %s", n, kind)
+		}
+	}
+	if findObj(off, "Deployment", "rel-artex-runner") != nil || findObj(off, "NetworkPolicy", "rel-artex-sandbox-default-deny") != nil {
+		t.Error("sandbox off renders the runner or its policies")
+	}
+	pplain, prefs := containerEnv(dig(podSpecOf(findObj(off, "Deployment", "rel-artex-panel")), "containers", 0))
+	if pplain[EnvSandboxMode] != ModeOff || pplain[EnvRunnerURL] != "" || prefs[EnvRunnerToken] != nil {
+		t.Errorf("sandbox off panel env %v %v", pplain, prefs)
+	}
+
+	never := renderChart(t, "images.pullPolicy=Never")
+	if pg := dig(podSpecOf(findObj(never, "StatefulSet", "rel-artex-postgres")), "containers", 0); dig(pg, "imagePullPolicy") != "IfNotPresent" {
+		t.Errorf("postgres follows the side-loaded ARTEX pull policy: %v", dig(pg, "imagePullPolicy"))
+	}
+	if dig(podSpecOf(findObj(never, "StatefulSet", "rel-artex-postgres")), "securityContext", "fsGroupChangePolicy") != "OnRootMismatch" {
+		t.Error("postgres fsGroupChangePolicy")
+	}
+
+	ext := renderChart(t, "postgres.enabled=false", "postgres.external.host=db.example", "postgres.external.sslMode=verify-full")
+	if len(objsOfKind(ext, "StatefulSet")) != 0 || findObj(ext, "NetworkPolicy", "rel-artex-postgres") != nil {
+		t.Error("external postgres still renders the bundled database")
+	}
+	pplain, _ = containerEnv(dig(podSpecOf(findObj(ext, "Deployment", "rel-artex-panel")), "containers", 0))
+	if pplain["ARTEX_PG_HOST"] != "db.example" || pplain["ARTEX_PG_SSLMODE"] != "verify-full" {
+		t.Errorf("external pg env %v", pplain)
+	}
+
+	opts := renderChart(t, "sandbox.runtimeClassName=gvisor", "sandbox.proxyDeniedCIDRs={10.0.0.0/8,192.168.0.0/16}",
+		"ingress.enabled=true", "ingress.host=artex.test", "panel.recordingProxy.enabled=true",
+		"networkPolicy.recordingProxyFrom[0].podSelector.matchLabels.role=client", "panel.env.ARTEX_LLM_MODEL=claude-opus-5-5")
+	rplain, _ := runnerEnv(t, opts)
+	if rplain["ARTEX_KUBE_RUNTIME_CLASS"] != "gvisor" || rplain["ARTEX_KUBE_PROXY_DENIED_CIDRS"] != "10.0.0.0/8,192.168.0.0/16" {
+		t.Errorf("runner options env %v", rplain)
+	}
+	if pods, _ := policyExprs(t, opts, "task-pods"); !strings.Contains(pods, "runtimeClassName == 'gvisor'") {
+		t.Error("policy does not pin the RuntimeClass")
+	}
+	if ing := findObj(opts, "Ingress", "rel-artex"); dig(ing, "spec", "rules", 0, "host") != "artex.test" {
+		t.Errorf("ingress %v", ing)
+	}
+	panel := dig(podSpecOf(findObj(opts, "Deployment", "rel-artex-panel")), "containers", 0)
+	if pplain, _ = containerEnv(panel); pplain["ARTEX_LLM_MODEL"] != "claude-opus-5-5" {
+		t.Errorf("panel.env not applied: %v", pplain)
+	}
+	if args := strList(dig(panel, "args")); !slices.Equal(args, []string{"-addr", ":8787", "-proxy", ":8788"}) {
+		t.Errorf("panel args %v", args)
+	}
+	rec := dig(findObj(opts, "NetworkPolicy", "rel-artex-panel"), "spec", "ingress", 1)
+	if dig(rec, "ports", 0, "port") != 8788 || dig(rec, "from", 0, "podSelector", "matchLabels", "role") != "client" {
+		t.Errorf("recording proxy ingress %v", rec)
+	}
+	defArgs := strList(dig(podSpecOf(findObj(renderChart(t), "Deployment", "rel-artex-panel")), "containers", 0, "args"))
+	if !slices.Equal(defArgs, []string{"-addr", ":8787", "-proxy", ""}) {
+		t.Errorf("default panel args %v (recording proxy must be off)", defArgs)
+	}
+}
+
+// With panelIngressFrom set, the helm test pod is still allowed in.
+func TestHelmChartTestPodReachesPanel(t *testing.T) {
+	objs := renderChart(t, "networkPolicy.panelIngressFrom[0].namespaceSelector.matchLabels.ingress=yes")
+	test := findObj(objs, "Pod", "rel-artex-test-panel")
+	from := dig(findObj(objs, "NetworkPolicy", "rel-artex-panel"), "spec", "ingress", 0, "from").([]any)
+	if len(from) != 2 {
+		t.Fatalf("panel ingress peers %v", from)
+	}
+	for k, v := range dig(from[1], "podSelector", "matchLabels").(map[string]any) {
+		if dig(test, "metadata", "labels", k) != v {
+			t.Errorf("test pod label %s != %v", k, v)
+		}
+	}
+}
+
+func TestHelmChartNotes(t *testing.T) {
+	notes := func(set ...string) string {
+		args := append([]string{"install", "rel", chartDir, "-n", "artex-ns", "--dry-run=client"}, setArgs(append([]string{"images.tag=" + testTag}, set...))...)
+		cmd := exec.Command(helmOrSkip(t), args...)
+		cmd.Env = append(os.Environ(), "KUBECONFIG="+os.DevNull)
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("helm install --dry-run %v: %v\n%s", set, err, out)
+		}
+		_, n, _ := strings.Cut(string(out), "\nNOTES:\n")
+		return n
+	}
+	// helm install --dry-run=client sees no admission API.
+	def := notes("ingress.enabled=true", "sandbox.admissionPolicy.unsafeDisable=true")
+	for _, want := range []string{"delete pods,services,networkpolicies -l artex.managed_by=artex-runner", "NodeLocal DNSCache",
+		"sandbox.clusterCIDRs is empty", "unsafeDisable=true", "rel-artex-secrets Secret", "ingress has no TLS"} {
+		if !strings.Contains(def, want) {
+			t.Errorf("NOTES lack %q:\n%s", want, def)
+		}
+	}
+	tn := notes(append(taskNSValues, "sandbox.clusterCIDRs={10.42.0.0/16}", "networkPolicy.enabled=false", "sandbox.admissionPolicy.unsafeDisable=true")...)
+	if strings.Contains(tn, "Secret") || !strings.Contains(tn, "-n "+taskNSName+" delete pods") || !strings.Contains(tn, "task pods still are") {
+		t.Errorf("task namespace NOTES:\n%s", tn)
+	}
+}
+
+func TestHelmChartLint(t *testing.T) {
+	for _, set := range [][]string{nil, {"images.tag=" + testTag}, append([]string{"images.tag=" + testTag, "sandbox.admissionPolicy.unsafeDisable=true"}, taskNSValues...)} {
+		if out, err := exec.Command(helmOrSkip(t), append([]string{"lint", "--strict", chartDir}, setArgs(set)...)...).CombinedOutput(); err != nil {
+			t.Fatalf("helm lint %v: %v\n%s", set, err, out)
+		}
+	}
+}
+
+func TestHelmChartNetworkPolicies(t *testing.T) {
+	objs := renderChart(t, "sandbox.clusterCIDRs={10.42.0.0/16,10.43.0.0/16}", "networkPolicy.apiServerCIDRs={10.43.0.1/32,172.18.0.2/32}")
+	deny := findObj(objs, "NetworkPolicy", "rel-artex-sandbox-default-deny")
+	if sel := dig(deny, "spec", "podSelector", "matchLabels").(map[string]any); len(sel) != 1 || sel[LabelManagedBy] != ManagedByRunner {
+		t.Errorf("default-deny selector %v does not match runner-managed pods", sel)
+	}
+	if dig(deny, "spec", "ingress") != nil || dig(deny, "spec", "egress") != nil {
+		t.Error("default-deny has allow rules")
+	}
+	runner := findObj(objs, "NetworkPolicy", "rel-artex-runner")
+	if dig(runner, "spec", "ingress", 0, "from", 0, "podSelector", "matchLabels", "app.kubernetes.io/component") != "panel" {
+		t.Errorf("runner ingress %v", dig(runner, "spec", "ingress"))
+	}
+	api := dig(runner, "spec", "egress", 1)
+	if dig(api, "to", 0, "ipBlock", "cidr") != "10.43.0.1/32" || dig(api, "to", 1, "ipBlock", "cidr") != "172.18.0.2/32" || len(dig(runner, "spec", "egress").([]any)) != 2 {
+		t.Errorf("runner egress %v", dig(runner, "spec", "egress"))
+	}
+	panel := findObj(objs, "NetworkPolicy", "rel-artex-panel")
+	eg := dig(panel, "spec", "egress").([]any)
+	last := eg[len(eg)-1]
+	if dig(last, "to", 0, "ipBlock", "cidr") != "0.0.0.0/0" || !slices.Contains(strList(dig(last, "to", 0, "ipBlock", "except")), "169.254.0.0/16") {
+		t.Errorf("panel egress %v", eg)
+	}
+	// The recording proxy is closed without peers: an empty "from" would open it.
+	rec := renderChart(t, "panel.recordingProxy.enabled=true")
+	if in := dig(findObj(rec, "NetworkPolicy", "rel-artex-panel"), "spec", "ingress").([]any); len(in) != 1 {
+		t.Errorf("recording proxy open without peers: %v", in)
+	}
+	// Task isolation does not depend on networkPolicy.enabled; the runner's does.
+	if n := len(objsOfKind(renderChart(t, "networkPolicy.enabled=false"), "NetworkPolicy")); n != 0 {
+		t.Errorf("networkPolicy.enabled=false rendered %d policies", n)
+	}
+}
+
+// The address lists in the network policy rules mirror the backend's.
+func TestHelmChartAdmissionPolicyAddressLists(t *testing.T) {
+	list := func(expr string) []string {
+		var out []string
+		for _, m := range regexp.MustCompile(`'([^']+)'`).FindAllStringSubmatch(expr, -1) {
+			out = append(out, m[1])
+		}
+		slices.Sort(out)
+		return slices.Compact(out)
+	}
+	set := func(groups ...[]string) []string {
+		var out []string
+		for _, g := range groups {
+			for _, c := range g {
+				if p := netip.MustParsePrefix(c); !p.Addr().Is4In6() {
+					out = append(out, c)
+				}
+			}
+		}
+		slices.Sort(out)
+		return slices.Compact(out)
+	}
+	var v4Never, denied []string
+	for _, c := range kubeNeverCIDRs {
+		if netip.MustParsePrefix(c).Addr().Is4() {
+			v4Never = append(v4Never, c)
+		}
+	}
+	for _, p := range defaultDeniedPrefixes {
+		denied = append(denied, p.String())
+	}
+	_, vars := policyExprs(t, renderChart(t), "task-networkpolicies")
+	if got, want := list(vars["required"]), set(DefaultProxyDeniedCIDRs, v4Never); !slices.Equal(got, want) {
+		t.Errorf("required excepts %v, want %v", got, want)
+	}
+	if got, want := list(vars["never"]), set(kubeNeverCIDRs, denied); !slices.Equal(got, want) {
+		t.Errorf("never (no cluster CIDRs) %v, want %v", got, want)
+	}
+	_, vars = policyExprs(t, renderChart(t, "sandbox.clusterCIDRs={10.42.0.0/16,fd00:42::/56}", "networkPolicy.apiServerCIDRs={172.18.0.2/32}"), "task-networkpolicies")
+	if got, want := list(vars["never"]), set(kubeNeverCIDRs, []string{"10.42.0.0/16", "fd00:42::/56", "172.18.0.2/32"}); !slices.Equal(got, want) {
+		t.Errorf("never %v, want %v", got, want)
+	}
+	if got := list(vars["required"]); !slices.Contains(got, "10.42.0.0/16") || !slices.Contains(got, "172.18.0.2/32") || slices.Contains(got, "fd00:42::/56") {
+		t.Errorf("required excepts %v", got)
+	}
+}
+
+// API server addresses go into the runner's cluster ranges, so the real proxy
+// policy carries every except the admission policy requires (a public API
+// endpoint outside the cluster CIDRs would otherwise deny every task).
+func TestHelmChartAPIServerCIDRsReachTheRunner(t *testing.T) {
+	objs := renderChart(t, "sandbox.clusterCIDRs={10.42.0.0/16,10.43.0.0/16}", "networkPolicy.apiServerCIDRs={10.43.0.1/32,34.118.0.10/32}")
+	plain, _ := runnerEnv(t, objs)
+	for k, v := range plain {
+		t.Setenv(k, v)
+	}
+	cfg, err := KubeConfigFromEnv()
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, vars := policyExprs(t, objs, "task-networkpolicies")
+	var required, never []netip.Prefix
+	for _, m := range regexp.MustCompile(`'([^']+)'`).FindAllStringSubmatch(vars["required"], -1) {
+		required = append(required, netip.MustParsePrefix(m[1]))
+	}
+	for _, m := range regexp.MustCompile(`'([^']+)'`).FindAllStringSubmatch(vars["never"], -1) {
+		never = append(never, netip.MustParsePrefix(m[1]))
+	}
+	if !slices.Contains(required, netip.MustParsePrefix("34.118.0.10/32")) {
+		t.Fatalf("required excepts %v lack the API endpoint", required)
+	}
+	f, srv := newFakeKubeAPI(t)
+	b := newTestKubeBackend(t, f, srv, func(c *KubeConfig) { c.ClusterCIDRs = cfg.ClusterCIDRs })
+	kt := &kubeTask{taskID: "t1", hash: kubeTaskHash("t1")}
+	pol := b.proxyPolicyObj("artex-p-"+kt.hash, kt, []string{"34.118.0.0/16", "203.0.113.0/24"})
+	covered := func(excepts []string, n netip.Prefix) bool {
+		for _, x := range excepts {
+			if p := netip.MustParsePrefix(x); p.Bits() <= n.Bits() && p.Contains(n.Addr()) {
+				return true
+			}
+		}
+		return false
+	}
+	for _, rule := range dig(pol, "spec", "egress").([]any) {
+		for _, peer := range dig(rule, "to").([]any) {
+			blk, ok := dig(peer, "ipBlock").(map[string]any)
+			if !ok {
+				continue
+			}
+			excepts, _ := blk["except"].([]string)
+			cidr := netip.MustParsePrefix(blk["cidr"].(string))
+			if cidr.Bits() == 0 {
+				for _, n := range required {
+					if !covered(excepts, n) {
+						t.Errorf("internet block lacks an except covering %s", n)
+					}
+				}
+				continue
+			}
+			for _, n := range never {
+				if n.Bits() <= cidr.Bits() && n.Contains(cidr.Addr()) || cidr.Bits() < n.Bits() && cidr.Contains(n.Addr()) && !covered(excepts, n) {
+					t.Errorf("scope block %s opens never-range %s", cidr, n)
+				}
+			}
+		}
+	}
+	if out, err := helmTemplate(t, "--api-versions", vapAPI, "--set", "images.tag="+testTag, "--set", "networkPolicy.apiServerCIDRs={34.118.0.10/32}"); err == nil || !strings.Contains(string(out), "set sandbox.clusterCIDRs") {
+		t.Errorf("apiServerCIDRs without clusterCIDRs accepted: %s", out)
+	}
+	// Null lists render.
+	renderChart(t, "sandbox.clusterCIDRs=null", "networkPolicy.apiServerCIDRs=null", "sandbox.proxyDeniedCIDRs=null")
 }

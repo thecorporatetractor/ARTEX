@@ -1,0 +1,45 @@
+apiVersion: v1
+kind: Pod
+metadata:
+  name: {{ include "artex.fullname" . }}-test-panel
+  labels:
+    {{- include "artex.labels" . | nindent 4 }}
+    app.kubernetes.io/component: test
+  annotations:
+    helm.sh/hook: test
+    helm.sh/hook-delete-policy: before-hook-creation,hook-succeeded
+spec:
+  restartPolicy: Never
+  automountServiceAccountToken: false
+  securityContext:
+    runAsNonRoot: true
+    runAsUser: 65534
+    seccompProfile:
+      type: RuntimeDefault
+  containers:
+    # The panel image ships curl and is already on the cluster.
+    - name: health
+      image: {{ include "artex.image" (list . .Values.images.artex) }}
+      imagePullPolicy: {{ .Values.images.pullPolicy }}
+      command:
+        - sh
+        - -c
+        - |
+          set -eu
+          base=http://{{ include "artex.fullname" . }}-panel:{{ .Values.panel.service.port }}
+          curl -fsS "$base/api/health"
+          echo
+          curl -fsS "$base/api/ready"
+          echo
+      resources:
+        requests:
+          cpu: 10m
+          memory: 16Mi
+        limits:
+          cpu: 100m
+          memory: 64Mi
+      securityContext:
+        allowPrivilegeEscalation: false
+        readOnlyRootFilesystem: true
+        capabilities:
+          drop: ["ALL"]

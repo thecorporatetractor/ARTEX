@@ -114,6 +114,11 @@ not the console afterwards.
 - Prebuilt GHCR images: the image is published from the next tagged release. Until then,
   `docker-compose.ghcr.yml` and `docker pull ghcr.io/baarai/artex` return `denied`; use the checkout
   build above.
+- Kubernetes: the Helm chart in [`deploy/helm/artex`](deploy/helm/artex/README.md) runs the panel,
+  PostgreSQL and the sandbox runner with its Kubernetes backend: every agent command runs in a
+  per-task pod, with no Docker socket. It needs a CNI that enforces NetworkPolicy and images from a
+  release that contains the Kubernetes backend (`images.tag`). `scripts/k3d-e2e.sh` builds the
+  images, installs the chart and tests it on a local k3d cluster.
 
 ## Troubleshooting
 
