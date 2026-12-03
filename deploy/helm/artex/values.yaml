@@ -99,6 +99,9 @@ sandbox:
   worker:
     cpuLimit: "2"
     memoryLimit: 2Gi
+  # Concurrent tasks the task namespace quota is sized for (each task runs a
+  # worker and a proxy pod). The runner itself has no cap.
+  maxTasks: 8
   # The cluster's pod, service and node CIDRs (IPv4 and IPv6), plus the API
   # server endpoint addresses on managed clusters. No task scope can open them.
   # Empty: scope CIDRs that overlap private, loopback or link-local ranges are
@@ -115,12 +118,33 @@ sandbox:
     namespace: kube-system
     podLabels:
       k8s-app: kube-dns
+  # Dedicated namespace for task pods (recommended on shared clusters). The chart
+  # then creates it with Pod Security "restricted", a default-deny NetworkPolicy,
+  # a ResourceQuota and LimitRange, the runner's Role there, and a data claim
+  # bound to the same ReadWriteMany storage as persistence.sandbox. Empty: task pods
+  # run in the release namespace.
+  taskNamespace:
+    name: ""
+    # false: the namespace already exists (its Pod Security labels are then yours).
+    # A namespace the chart creates is kept on uninstall, with its data claim.
+    create: true
+    data:
+      # Claim in the task namespace that already exists, or ...
+      existingClaim: ""
+      # ... a pre-created ReadWriteMany PersistentVolume exposing the same storage
+      # as persistence.sandbox (for example a second PV on the same NFS export).
+      volumeName: ""
+      storageClass: ""
+      size: 20Gi
+    quota:
+      limitsCpu: "20"
+      limitsMemory: 20Gi
   # ValidatingAdmissionPolicies confine the runner's service account to task
   # objects exactly as the backend builds them (see README.md). They need
   # Kubernetes 1.31+ and cluster-scoped rights to install; the chart refuses to
   # render without the admissionregistration.k8s.io/v1 API unless unsafeDisable
   # is set, which leaves a compromised runner free to create any pod in the
-  # release namespace.
+  # task namespace.
   admissionPolicy:
     unsafeDisable: false
 
@@ -141,7 +165,7 @@ persistence:
     storageClass: ""
     # ReadWriteOnce: every pod is pinned to the runner's node (single-node, k3d,
     # local-path). ReadWriteMany (NFS, CephFS, Longhorn RWX, EFS, ...) lets task pods
-    # schedule anywhere.
+    # schedule anywhere; sandbox.taskNamespace needs it.
     accessMode: ReadWriteOnce
   keys:
     existingClaim: ""

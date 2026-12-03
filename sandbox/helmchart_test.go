@@ -462,3 +462,130 @@ func TestHelmChartSchemaRejectsUnsafeValues(t *testing.T) {
 		}
 	}
 }
+
+const taskNSName = "artex-tasks"
+
+// taskNSValues switch the chart to a dedicated task namespace.
+var taskNSValues = []string{"sandbox.taskNamespace.name=" + taskNSName, "persistence.sandbox.accessMode=ReadWriteMany",
+	"sandbox.taskNamespace.data.volumeName=artex-task-pv"}
+
+func TestHelmChartTaskNamespace(t *testing.T) {
+	objs := renderChart(t, append(taskNSValues, "sandbox.maxTasks=5")...)
+	ns := findObj(objs, "Namespace", taskNSName)
+	if dig(ns, "metadata", "labels", "pod-security.kubernetes.io/enforce") != "restricted" || dig(ns, "metadata", "annotations", "helm.sh/resource-policy") != "keep" {
+		t.Errorf("task namespace %v", dig(ns, "metadata"))
+	}
+	deny := findObj(objs, "NetworkPolicy", "rel-artex-default-deny")
+	if dig(deny, "metadata", "namespace") != taskNSName || len(dig(deny, "spec", "podSelector").(map[string]any)) != 0 ||
+		!slices.Equal(strList(dig(deny, "spec", "policyTypes")), []string{"Ingress", "Egress"}) {
+		t.Errorf("task namespace default-deny %v", deny)
+	}
+	if q := findObj(objs, "ResourceQuota", "rel-artex-tasks"); dig(q, "spec", "hard", "pods") != "10" || dig(q, "metadata", "namespace") != taskNSName {
+		t.Errorf("quota %v", q)
+	}
+	if findObj(objs, "LimitRange", "rel-artex-tasks") == nil {
+		t.Error("no LimitRange")
+	}
+	pvc := findObj(objs, "PersistentVolumeClaim", "rel-artex-task-data")
+	if dig(pvc, "metadata", "namespace") != taskNSName || dig(pvc, "spec", "volumeName") != "artex-task-pv" ||
+		!slices.Equal(strList(dig(pvc, "spec", "accessModes")), []string{"ReadWriteMany"}) {
+		t.Errorf("task data claim %v", pvc)
+	}
+	// The runner's Role, binding and the task service account live in the task
+	// namespace only; the policies bind to it.
+	if len(objsOfKind(objs, "Role")) != 1 || dig(findObj(objs, "Role", "rel-artex-runner"), "metadata", "namespace") != taskNSName ||
+		dig(findObj(objs, "RoleBinding", "rel-artex-runner"), "metadata", "namespace") != taskNSName ||
+		dig(findObj(objs, "ServiceAccount", "rel-artex-task"), "metadata", "namespace") != taskNSName {
+		t.Error("runner Role, binding or task service account outside the task namespace")
+	}
+	if dig(findObj(objs, "RoleBinding", "rel-artex-runner"), "subjects", 0, "namespace") != "artex-ns" {
+		t.Error("binding subject not the runner in the release namespace")
+	}
+	for _, b := range objsOfKind(objs, "ValidatingAdmissionPolicyBinding") {
+		if dig(b, "spec", "matchResources", "namespaceSelector", "matchLabels", "kubernetes.io/metadata.name") != taskNSName {
+			t.Errorf("policy binding %v", dig(b, "metadata", "name"))
+		}
+	}
+	plain, refs := runnerEnv(t, objs)
+	if plain["ARTEX_KUBE_NAMESPACE"] != taskNSName || refs["ARTEX_KUBE_NAMESPACE"] != nil || plain["ARTEX_KUBE_DATA_CLAIM"] != "rel-artex-task-data" || refs["ARTEX_KUBE_PIN_NODE"] != nil {
+		t.Errorf("runner env %v %v", plain, refs)
+	}
+	pods, _ := policyExprs(t, objs, "task-pods")
+	if !strings.Contains(pods, "claimName == 'rel-artex-task-data'") || !strings.Contains(pods, "!has(object.spec.affinity)") {
+		t.Error("task-pods policy does not follow the task namespace claim and RWX")
+	}
+	// The runner itself still mounts the release namespace's sandbox claim.
+	if c := dig(podSpecOf(findObj(objs, "Deployment", "rel-artex-runner")), "volumes", 0, "persistentVolumeClaim", "claimName"); c != "rel-artex-sandbox" {
+		t.Errorf("runner claim %v", c)
+	}
+}
+
+// A task namespace needs ReadWriteMany storage it can share, and a name of its own.
+func TestHelmChartTaskNamespaceRequirements(t *testing.T) {
+	for _, set := range [][]string{
+		{"sandbox.taskNamespace.name=" + taskNSName},
+		{"sandbox.taskNamespace.name=artex-ns", "persistence.sandbox.accessMode=ReadWriteMany", "sandbox.taskNamespace.data.volumeName=pv"},
+		{"sandbox.taskNamespace.name=" + taskNSName, "persistence.sandbox.accessMode=ReadWriteMany"},
+	} {
+		if out, err := helmTemplate(t, append([]string{"--api-versions", vapAPI}, setArgs(append([]string{"images.tag=" + testTag}, set...))...)...); err == nil {
+			t.Errorf("%v accepted", set)
+		} else if !regexp.MustCompile(`ReadWriteMany|must differ|volumeName`).Match(out) {
+			t.Errorf("%v failed for an unexpected reason: %s", set, out)
+		}
+	}
+}
+
+func TestHelmChartRunnerEnvMatchesBackend(t *testing.T) {
+	objs := renderChart(t, "sandbox.clusterCIDRs={10.42.0.0/16,10.43.0.0/16,fd00:42::/56,172.18.0.0/16}")
+	plain, refs := runnerEnv(t, objs)
+	if plain[EnvRunnerBackend] != BackendKubernetes {
+		t.Fatalf("runner backend env = %q", plain[EnvRunnerBackend])
+	}
+	// Every ARTEX_KUBE_* name the chart sets must be one the backend reads.
+	src, err := os.ReadFile("kube.go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	names := []string{}
+	for k := range plain {
+		names = append(names, k)
+	}
+	for k := range refs {
+		names = append(names, k)
+	}
+	for _, name := range names {
+		if strings.HasPrefix(name, "ARTEX_KUBE_") && !bytes.Contains(src, []byte(`"`+name+`"`)) {
+			t.Errorf("chart sets %s but kube.go never reads it", name)
+		}
+	}
+	// The rendered plain values parse with the backend's own config reader.
+	for k, v := range plain {
+		t.Setenv(k, v)
+	}
+	t.Setenv("ARTEX_KUBE_NAMESPACE", "artex-ns")
+	cfg, err := KubeConfigFromEnv()
+	if err != nil {
+		t.Fatalf("KubeConfigFromEnv on rendered env: %v", err)
+	}
+	if !slices.Equal(cfg.ClusterCIDRs, []string{"10.42.0.0/16", "10.43.0.0/16", "fd00:42::/56", "172.18.0.0/16"}) {
+		t.Errorf("cluster CIDRs = %v", cfg.ClusterCIDRs)
+	}
+	if cfg.TasksSubPath != "tasks" || cfg.AuditSubPath != "egress-audit" || cfg.ServiceAccount != "rel-artex-task" {
+		t.Errorf("sub paths %q %q, service account %q", cfg.TasksSubPath, cfg.AuditSubPath, cfg.ServiceAccount)
+	}
+	if findObj(objs, "ServiceAccount", cfg.ServiceAccount)["automountServiceAccountToken"] != false {
+		t.Error("task service account mounts its token")
+	}
+	if plain[EnvWorkerImage] != "ghcr.io/baarai/artex-worker:"+testTag || plain[EnvProxyImage] != "ghcr.io/baarai/artex-egress-proxy:"+testTag {
+		t.Errorf("images = %s %s", plain[EnvWorkerImage], plain[EnvProxyImage])
+	}
+	if m := mounts(dig(podSpecOf(findObj(objs, "Deployment", "rel-artex-runner")), "containers", 0)); m[plain[EnvWorkspaceRoot]] != "sandbox:"+cfg.TasksSubPath || m[plain[EnvAuditRoot]] != "sandbox:"+cfg.AuditSubPath {
+		t.Errorf("runner mounts %v vs roots %s %s", m, plain[EnvWorkspaceRoot], plain[EnvAuditRoot])
+	}
+	pplain, _ := containerEnv(dig(podSpecOf(findObj(objs, "Deployment", "rel-artex-panel")), "containers", 0))
+	for k := range pplain {
+		if strings.HasPrefix(k, "ARTEX_KUBE_") {
+			t.Errorf("panel env has %s", k)
+		}
+	}
+}

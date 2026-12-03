@@ -1,0 +1,91 @@
+{{- $tn := .Values.sandbox.taskNamespace }}
+{{- if and (eq .Values.sandbox.mode "required") $tn.name }}
+{{- $full := include "artex.fullname" . }}
+{{- if eq $tn.name .Release.Namespace }}
+{{- fail "sandbox.taskNamespace.name must differ from the release namespace (leave it empty to run task pods there)" }}
+{{- end }}
+{{- if $tn.create }}
+# Task pods only. Pod Security "restricted" rejects host access, root and extra
+# capabilities. Kept on uninstall (with the task data claim): delete it yourself.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: {{ $tn.name }}
+  labels:
+    {{- include "artex.labels" . | nindent 4 }}
+    pod-security.kubernetes.io/enforce: restricted
+    pod-security.kubernetes.io/enforce-version: latest
+    pod-security.kubernetes.io/warn: restricted
+    pod-security.kubernetes.io/audit: restricted
+  annotations:
+    helm.sh/resource-policy: keep
+---
+{{- end }}
+# Nothing in the task namespace talks unless a per-task policy of the runner allows it.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ $full }}-default-deny
+  namespace: {{ $tn.name }}
+  labels:
+    {{- include "artex.labels" . | nindent 4 }}
+spec:
+  podSelector: {}
+  policyTypes: ["Ingress", "Egress"]
+---
+# Each task runs a worker and a proxy pod; more tasks than maxTasks fail to start.
+apiVersion: v1
+kind: ResourceQuota
+metadata:
+  name: {{ $full }}-tasks
+  namespace: {{ $tn.name }}
+  labels:
+    {{- include "artex.labels" . | nindent 4 }}
+spec:
+  hard:
+    pods: {{ mul 2 .Values.sandbox.maxTasks | quote }}
+    services: {{ .Values.sandbox.maxTasks | quote }}
+    limits.cpu: {{ $tn.quota.limitsCpu | quote }}
+    limits.memory: {{ $tn.quota.limitsMemory | quote }}
+---
+apiVersion: v1
+kind: LimitRange
+metadata:
+  name: {{ $full }}-tasks
+  namespace: {{ $tn.name }}
+  labels:
+    {{- include "artex.labels" . | nindent 4 }}
+spec:
+  limits:
+    - type: Container
+      max:
+        cpu: {{ .Values.sandbox.worker.cpuLimit | quote }}
+        memory: {{ .Values.sandbox.worker.memoryLimit | quote }}
+      default:
+        cpu: 500m
+        memory: 256Mi
+      defaultRequest:
+        cpu: 50m
+        memory: 32Mi
+{{- if not $tn.data.existingClaim }}
+---
+# Same storage as persistence.sandbox, seen from the task namespace: the runner
+# prepares task directories through its own mount, task pods mount them here.
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: {{ include "artex.taskDataClaim" . }}
+  namespace: {{ $tn.name }}
+  labels:
+    {{- include "artex.labels" . | nindent 4 }}
+  annotations:
+    helm.sh/resource-policy: keep
+spec:
+  accessModes: ["ReadWriteMany"]
+  volumeName: {{ required "sandbox.taskNamespace.data.volumeName (a ReadWriteMany PV on the storage of persistence.sandbox) or data.existingClaim is required" $tn.data.volumeName | quote }}
+  storageClassName: {{ $tn.data.storageClass | quote }}
+  resources:
+    requests:
+      storage: {{ $tn.data.size }}
+{{- end }}
+{{- end }}

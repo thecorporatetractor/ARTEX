@@ -93,10 +93,15 @@ spec:
                 secretKeyRef:
                   name: {{ include "artex.secretName" . }}
                   key: ARTEX_RUNNER_TOKEN
+            {{- if .Values.sandbox.taskNamespace.name }}
+            - name: ARTEX_KUBE_NAMESPACE
+              value: {{ .Values.sandbox.taskNamespace.name | quote }}
+            {{- else }}
             - name: ARTEX_KUBE_NAMESPACE
               valueFrom:
                 fieldRef:
                   fieldPath: metadata.namespace
+            {{- end }}
             - name: ARTEX_KUBE_DATA_CLAIM
               value: {{ include "artex.taskDataClaim" . | quote }}
             - name: ARTEX_KUBE_TASKS_SUBPATH

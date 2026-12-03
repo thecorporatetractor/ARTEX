@@ -44,14 +44,18 @@ app.kubernetes.io/component: {{ index . 1 }}
 {{- default (printf "%s-keys" (include "artex.fullname" .)) .Values.persistence.keys.existingClaim -}}
 {{- end -}}
 
-{{/* Namespace task pods run in. */}}
+{{/* Namespace task pods run in: sandbox.taskNamespace.name or the release namespace. */}}
 {{- define "artex.taskNamespace" -}}
-{{- .Release.Namespace -}}
+{{- default .Release.Namespace .Values.sandbox.taskNamespace.name -}}
 {{- end -}}
 
 {{/* Claim task pods mount, in the task namespace. */}}
 {{- define "artex.taskDataClaim" -}}
+{{- if .Values.sandbox.taskNamespace.name -}}
+{{- default (printf "%s-task-data" (include "artex.fullname" .)) .Values.sandbox.taskNamespace.data.existingClaim -}}
+{{- else -}}
 {{- include "artex.sandboxClaim" . -}}
+{{- end -}}
 {{- end -}}
 
 {{- define "artex.runnerURL" -}}

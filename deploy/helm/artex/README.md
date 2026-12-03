@@ -62,11 +62,12 @@ APIs: pass `--api-versions admissionregistration.k8s.io/v1/ValidatingAdmissionPo
 The runner's per-task objects are not Helm objects. Delete them first:
 
 ```sh
-kubectl -n artex delete pods,services,networkpolicies -l artex.managed_by=artex-runner
+kubectl -n <task namespace> delete pods,services,networkpolicies -l artex.managed_by=artex-runner
 helm uninstall artex -n artex
 ```
 
-The `data`, `sandbox` and `keys` claims are kept (`helm.sh/resource-policy: keep`):
+The `data`, `sandbox`, `keys` and task data claims are kept
+(`helm.sh/resource-policy: keep`), and so is a task namespace the chart created:
 delete them yourself to remove the data.
 
 ## What gets deployed
@@ -75,13 +76,19 @@ delete them yourself to remove the data.
 |---|---|
 | `Deployment/<release>-panel` | ARTEX panel. Starts as root and drops every agent process to uid/gid 10001 itself; its startup self-test refuses to run if that isolation fails. Capabilities `CHOWN DAC_OVERRIDE FOWNER SETUID SETGID KILL` only (ownership of the shared run directories, the uid drop, killing agent process groups), `allowPrivilegeEscalation: false`, read-only root filesystem (writable: the volumes and an `emptyDir` `/tmp`, mode 1777), no service-account token. |
 | `Deployment/<release>-runner` | `artex-runner` with `ARTEX_RUNNER_BACKEND=kubernetes`. Root only for `CAP_CHOWN` (per-task directories are handed to uid 10001), read-only root filesystem. |
-| `Role/<release>-runner` | In the release namespace: pods (get/list/create/delete), pods/exec, services, networkpolicies. No secrets, no cluster-wide access. |
+| `Role/<release>-runner` | In the task namespace: pods (get/list/create/delete), pods/exec, services, networkpolicies. No secrets, no cluster-wide access. |
 | `ServiceAccount/<release>-task` | Identity of task pods. Its token is never mounted. |
 | `ValidatingAdmissionPolicy` × 4 | What the runner's service account may create. See [Runner confinement](#runner-confinement). |
 | `StatefulSet/<release>-postgres` | Bundled PostgreSQL 16 with SCRAM auth (`postgres.enabled=false` for an external database). |
 | `NetworkPolicy` × 4 | Default-deny for runner-managed pods; runner, database and panel ingress and egress. See [Network policies](#network-policies). |
 | `Secret/<release>-secrets` | Runner token and database password (generated once and kept across upgrades), plus LLM keys. |
 | PVCs | `data` and `keys` (panel only), `sandbox` (`tasks/` and `egress-audit/` only: panel, runner, task pods). |
+
+With `sandbox.taskNamespace.name` set, the chart also creates that namespace with
+Pod Security `restricted`, a default-deny NetworkPolicy for all its pods, a
+`ResourceQuota` (pods = 2 × `sandbox.maxTasks`, CPU and memory limits), a
+`LimitRange`, and the task data claim. Uninstall keeps the namespace and that
+claim.
 
 ### Per task (created by the runner)
 
@@ -130,7 +137,7 @@ The schema refuses `/0` and IPv4-mapped IPv6 (`::ffff:`) entries.
 ## Runner confinement
 
 The runner's Role lets it create pods, services and policies and exec into pods
-in the release namespace. If the runner were compromised, that would reach the
+in the task namespace. If the runner were compromised, that would reach the
 chart's Secret, the panel's volumes and every pod there. Admission policies
 (Kubernetes 1.31+, checked live by `scripts/k3d-admission-check.sh`) limit
 every request of the runner's service account to the objects the backend
@@ -184,6 +191,13 @@ and metadata never-list: private ranges outside the cluster, CGNAT, multicast,
 `sandbox.proxyDeniedCIDRs` applies only to the proxy's `0.0.0.0/0` block, not
 to scope blocks.
 
+`sandbox.taskNamespace.name` (recommended on shared clusters) adds a namespace
+with Pod Security `restricted`, a default-deny policy and a quota, so task pods
+share nothing with the release. The sandbox volume must then be `ReadWriteMany`,
+and the task namespace needs its own claim on the same storage: a pre-created
+PersistentVolume (`sandbox.taskNamespace.data.volumeName`, for example a second PV
+on the same NFS export or CephFS path) or an existing claim (`data.existingClaim`).
+
 ## Network policies
 
 Task pods are isolated by the runner's own per-task policies, whatever
@@ -216,7 +230,7 @@ runner mount both, task pods their own sub-directories.
   pins every task pod to that node (`nodeAffinity` on `metadata.name`). Use it for
   single-node clusters and k3d.
 - `ReadWriteMany` (NFS, CephFS, Longhorn RWX, EFS, Azure Files, ...) lets task pods
-  schedule anywhere.
+  schedule anywhere. Required with `sandbox.taskNamespace`.
 
 `ReadWriteOncePod` is rejected: several pods must mount the volume.
 
@@ -232,7 +246,8 @@ runner mount both, task pods their own sub-directories.
 | `panel.env` | `{}` | Plain settings (`ARTEX_LLM_MODEL`, ...). The schema refuses secret-like names (`*_KEY`, `*_TOKEN`, `*_PASSWORD`, `*_SECRET`), `PG*`, and names the chart owns (`ARTEX_PG_*`, `ARTEX_RUNNER_*`, `ARTEX_KUBE_*`, `ARTEX_SANDBOX`, `ARTEX_ALLOW_UNISOLATED`, ...). |
 | `sandbox.mode` | `required` | `off` runs agents inside the panel container. Not recommended. |
 | `sandbox.clusterCIDRs` | `[]` | See [Cluster CIDRs](#cluster-cidrs). |
-| `sandbox.admissionPolicy.unsafeDisable` | `false` | Install without the admission policies. Leaves a compromised runner free to create any pod in the release namespace. |
+| `sandbox.taskNamespace.*` | off | See [Runner confinement](#runner-confinement). `quota.limitsCpu` / `limitsMemory` size the quota for `sandbox.maxTasks` (default 8). |
+| `sandbox.admissionPolicy.unsafeDisable` | `false` | Install without the admission policies. Leaves a compromised runner free to create any pod in the task namespace. |
 | `sandbox.runtimeClassName` | `""` | Run task pods under gVisor or Kata for kernel isolation. |
 | `sandbox.worker.cpuLimit` / `memoryLimit` | `2` / `2Gi` | |
 | `sandbox.podReadyTimeout` | `2m` | Image pull, scheduling and policy programming must finish within it. |
@@ -275,7 +290,7 @@ do not match `sandbox.dns.*`.
   pod did not match the policy, usually because the images in the runner's
   environment differ from `images.*`.
 - **Task pods stay Pending.** With `ReadWriteOnce`, the node the runner runs on
-  needs capacity for the task pods.
+  needs capacity for the task pods. In a task namespace, check the quota.
 
 ## Limitations
 

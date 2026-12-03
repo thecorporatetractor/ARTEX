@@ -34,8 +34,8 @@ are dropped. Set it to the pod, service and node CIDRs (see README.md).
 
 WARNING: sandbox.admissionPolicy.unsafeDisable=true. The runner's admission
 policies are not installed: a compromised runner can create any pod in namespace
-{{ $ns }}, including pods that mount the {{ include "artex.secretName" . }} Secret or
-the keys volume, and exec into any pod there.
+{{ $ns }}{{ if not .Values.sandbox.taskNamespace.name }}, including pods that mount the
+{{ include "artex.secretName" . }} Secret or the keys volume{{ end }}, and exec into any pod there.
 {{- end }}
 {{- if not .Values.networkPolicy.enabled }}
 

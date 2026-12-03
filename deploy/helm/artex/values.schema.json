@@ -127,6 +127,7 @@
             "memoryLimit": { "$ref": "#/definitions/storageSize" }
           }
         },
+        "maxTasks": { "type": "integer", "minimum": 1, "maximum": 1000 },
         "clusterCIDRs": { "type": "array", "items": { "$ref": "#/definitions/cidr" } },
         "proxyDeniedCIDRs": { "type": "array", "items": { "$ref": "#/definitions/ipv4Cidr" } },
         "dns": {
@@ -140,6 +141,32 @@
               "minProperties": 1,
               "additionalProperties": { "type": "string", "pattern": "^[^,=]*$" },
               "propertyNames": { "pattern": "^[^,=]+$" }
+            }
+          }
+        },
+        "taskNamespace": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "name": { "type": "string", "pattern": "^([a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?)?$" },
+            "create": { "type": "boolean" },
+            "data": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "existingClaim": { "type": "string" },
+                "volumeName": { "type": "string" },
+                "storageClass": { "type": "string" },
+                "size": { "$ref": "#/definitions/storageSize" }
+              }
+            },
+            "quota": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "limitsCpu": { "type": "string", "pattern": "^[0-9]+(\\.[0-9]+)?m?$" },
+                "limitsMemory": { "$ref": "#/definitions/storageSize" }
+              }
             }
           }
         },
@@ -241,5 +268,12 @@
       "additionalProperties": false,
       "properties": { "annotations": { "type": "object" } }
     }
+  },
+  "if": {
+    "properties": { "sandbox": { "properties": { "taskNamespace": { "properties": { "name": { "minLength": 1 } }, "required": ["name"] } }, "required": ["taskNamespace"] } },
+    "required": ["sandbox"]
+  },
+  "then": {
+    "properties": { "persistence": { "properties": { "sandbox": { "properties": { "accessMode": { "const": "ReadWriteMany" } } } } } }
   }
 }

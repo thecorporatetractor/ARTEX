@@ -1,6 +1,6 @@
 {{- if .Values.networkPolicy.enabled }}
 {{- $sandbox := eq .Values.sandbox.mode "required" }}
-{{- if $sandbox }}
+{{- if and $sandbox (not .Values.sandbox.taskNamespace.name) }}
 # Baseline for every pod the runner creates: no traffic at all. The runner adds a
 # per-task policy pair (worker -> own proxy; proxy -> DNS + internet + scope) before
 # it creates a task's pods and probes it before the first command, so task
