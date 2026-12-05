@@ -2,6 +2,7 @@ package db
 
 import (
 	"database/sql"
+	"errors"
 	"fmt"
 	"strconv"
 )
@@ -70,38 +71,31 @@ ON CONFLICT (key) DO NOTHING`, key, value)
 	return n > 0, nil
 }
 
-// RotatePassword stores hash and increments the monotonic version in one
-// transaction. A failure leaves both rows unchanged. The returned version is
-// the value new sessions must carry. When revokeUser is set, every session of
-// that user is revoked in the same transaction.
-func (d *DB) RotatePassword(hashKey, hash, versionKey, revokeUser string) (int64, error) {
+// RotatePassword stores hash as the password of the local user userID,
+// increments the monotonic password version and revokes every session of the
+// user, in one transaction. A failure leaves all of it unchanged. The
+// returned version is the value new sessions must carry. ErrUserInvalid: no
+// such local user.
+func (d *DB) RotatePassword(userID int64, hash, versionKey string) (int64, error) {
 	tx, err := d.Begin()
 	if err != nil {
 		return 0, err
 	}
 	defer tx.Rollback()
-	sealed, err := sealSetting(hashKey, hash)
+	res, err := tx.Exec(`UPDATE users SET password_hash=$2, updated_at=now() WHERE id=$1 AND source='local'`, userID, hash)
 	if err != nil {
 		return 0, err
 	}
-	if _, err := tx.Exec(`
-INSERT INTO settings(key, value) VALUES ($1, $2)
-ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = now()`, hashKey, sealed); err != nil {
+	if n, err := res.RowsAffected(); err != nil {
 		return 0, err
+	} else if n == 0 {
+		return 0, fmt.Errorf("%w: no local user %d", ErrUserInvalid, userID)
 	}
-	var raw string
-	if err := tx.QueryRow(`
-INSERT INTO settings(key, value) VALUES ($1, '1')
-ON CONFLICT (key) DO UPDATE
-SET value = (settings.value::bigint + 1)::text, updated_at = now()
-RETURNING value`, versionKey).Scan(&raw); err != nil {
-		return 0, err
-	}
-	n, err := strconv.ParseInt(raw, 10, 64)
+	n, err := bumpPasswordVersion(tx, versionKey)
 	if err != nil {
 		return 0, err
 	}
-	if err := revokeSessionsOf(tx, revokeUser); err != nil {
+	if err := revokeSessionsOf(tx, userID); err != nil {
 		return 0, err
 	}
 	if err := tx.Commit(); err != nil {
@@ -110,51 +104,43 @@ RETURNING value`, versionKey).Scan(&raw); err != nil {
 	return n, nil
 }
 
-// InsertPassword writes the hash only when that key is absent, and in the same
-// transaction sets the version to 1, or to the stored version plus one when a
-// version row is left from an earlier password (its hash was removed, for
-// example by hand to run the first-time setup again). The version never goes
-// back, so a token bound to an earlier password, which may have no session
-// row to revoke, is not accepted again. inserted is false when the hash
-// already exists; the version row is then left as it was. When revokeUser is
-// set and the hash is written, every session of that user is revoked in the
-// same transaction.
-func (d *DB) InsertPassword(hashKey, hash, versionKey, revokeUser string) (version int64, inserted bool, err error) {
+// InsertPassword sets the password of the local user username (any letter
+// case) only when it has none, and in the same transaction increments the
+// password version and revokes the user's sessions. The version is 1 on a new
+// install, or the stored version plus one when a version row is left from an
+// earlier password (its hash was removed, for example by hand to run the
+// first-time setup again). The version never goes back, so a token bound to an
+// earlier password, which may have no session row to revoke, is not accepted
+// again. inserted is false when the user already has a password; nothing is
+// written then. ErrUserInvalid: no such local user.
+func (d *DB) InsertPassword(username, hash, versionKey string) (version int64, inserted bool, err error) {
 	tx, err := d.Begin()
 	if err != nil {
 		return 0, false, err
 	}
 	defer tx.Rollback()
-	sealed, err := sealSetting(hashKey, hash)
+	var id int64
+	var has bool
+	err = tx.QueryRow(`SELECT id, password_hash IS NOT NULL FROM users
+WHERE lower(username)=lower($1) AND source='local' FOR UPDATE`, username).Scan(&id, &has)
+	if errors.Is(err, sql.ErrNoRows) {
+		return 0, false, fmt.Errorf("%w: no local user %q", ErrUserInvalid, username)
+	}
+	if err != nil || has {
+		return 0, false, err
+	}
+	// The row is locked, and the update checks again that it has no hash.
+	res, err := tx.Exec(`UPDATE users SET password_hash=$2, updated_at=now() WHERE id=$1 AND password_hash IS NULL`, id, hash)
 	if err != nil {
 		return 0, false, err
 	}
-	res, err := tx.Exec(`
-INSERT INTO settings(key, value) VALUES ($1, $2)
-ON CONFLICT (key) DO NOTHING`, hashKey, sealed)
-	if err != nil {
+	if n, err := res.RowsAffected(); err != nil || n == 0 {
 		return 0, false, err
 	}
-	n, err := res.RowsAffected()
-	if err != nil {
+	if version, err = bumpPasswordVersion(tx, versionKey); err != nil {
 		return 0, false, err
 	}
-	if n == 0 {
-		return 0, false, nil
-	}
-	var raw string
-	if err := tx.QueryRow(`
-INSERT INTO settings(key, value) VALUES ($1, '1')
-ON CONFLICT (key) DO UPDATE
-SET value = (settings.value::bigint + 1)::text, updated_at = now()
-RETURNING value`, versionKey).Scan(&raw); err != nil {
-		return 0, false, err
-	}
-	version, err = strconv.ParseInt(raw, 10, 64)
-	if err != nil {
-		return 0, false, err
-	}
-	if err := revokeSessionsOf(tx, revokeUser); err != nil {
+	if err := revokeSessionsOf(tx, id); err != nil {
 		return 0, false, err
 	}
 	if err := tx.Commit(); err != nil {
@@ -163,14 +149,59 @@ RETURNING value`, versionKey).Scan(&raw); err != nil {
 	return version, true, nil
 }
 
-// revokeSessionsOf revokes every active session of username (any letter
-// case) inside tx. An empty username revokes nothing.
-func revokeSessionsOf(tx *sql.Tx, username string) error {
-	if username == "" {
-		return nil
+// MovePasswordSetting moves a password hash from the setting hashKey onto the
+// local user username (any letter case) and deletes the setting, in one
+// transaction. Releases before the users table kept the ARTEX password there.
+// The hash replaces the user's: only those releases, or a reset-password.sh
+// from them, write the setting, so it is newer than the row. moved is false
+// when the setting is absent, or empty (it is deleted then). ErrUserInvalid:
+// no such local user; the setting is kept.
+func (d *DB) MovePasswordSetting(hashKey, username string) (moved bool, err error) {
+	tx, err := d.Begin()
+	if err != nil {
+		return false, err
 	}
-	if _, err := tx.Exec(`UPDATE user_sessions SET revoked_at=now()
-WHERE revoked_at IS NULL AND user_id IN (SELECT id FROM users WHERE lower(username)=lower($1))`, username); err != nil {
+	defer tx.Rollback()
+	var hash string
+	err = tx.QueryRow(`DELETE FROM settings WHERE key=$1 RETURNING value`, hashKey).Scan(&hash)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	if hash != "" {
+		res, err := tx.Exec(`UPDATE users SET password_hash=$2, updated_at=now()
+WHERE lower(username)=lower($1) AND source='local'`, username, hash)
+		if err != nil {
+			return false, err
+		}
+		if n, err := res.RowsAffected(); err != nil {
+			return false, err
+		} else if n == 0 {
+			return false, fmt.Errorf("%w: no local user %q", ErrUserInvalid, username)
+		}
+	}
+	return hash != "", tx.Commit()
+}
+
+// bumpPasswordVersion increments the password version in tx, starting at 1,
+// and returns the new value.
+func bumpPasswordVersion(tx *sql.Tx, versionKey string) (int64, error) {
+	var raw string
+	if err := tx.QueryRow(`
+INSERT INTO settings(key, value) VALUES ($1, '1')
+ON CONFLICT (key) DO UPDATE
+SET value = (settings.value::bigint + 1)::text, updated_at = now()
+RETURNING value`, versionKey).Scan(&raw); err != nil {
+		return 0, err
+	}
+	return strconv.ParseInt(raw, 10, 64)
+}
+
+// revokeSessionsOf revokes every active session of the user inside tx.
+func revokeSessionsOf(tx *sql.Tx, userID int64) error {
+	if _, err := tx.Exec(`UPDATE user_sessions SET revoked_at=now() WHERE user_id=$1 AND revoked_at IS NULL`, userID); err != nil {
 		return fmt.Errorf("revoke sessions: %w", err)
 	}
 	return nil
